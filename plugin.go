@@ -1,69 +1,91 @@
 package gormup
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
 	"slices"
 	"strings"
 
+	"github.com/vgofn/gormup/internal/entity"
+	"github.com/vgofn/gormup/internal/fn"
+	"github.com/vgofn/gormup/internal/registrar"
+	"github.com/vgofn/gormup/internal/settings"
+	"github.com/vgofn/gormup/internal/store"
 	"gorm.io/gorm"
-	"gorm.io/gorm/callbacks"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
-)
-
-const (
-	forceKey = "force"
-
-	supportKey             = "gormup:support"
-	entityKey              = "gormup:entity"
-	withoutQueryCacheKey   = "gormup:without_query_cache"
-	withoutReduceUpdateKey = "gormup:without_reduce_update"
 )
 
 var ErrNotChanged = errors.New("not changed")
 var ErrAlreadyFetched = errors.New("already fetched")
 
+type Config struct {
+	SaveChangesOnlyEnabled bool
+	FetchCachingEnabled    bool
+	AdditionalPrimaryKeys  map[string][]string
+}
+
 type plugin struct {
-	config   Config
-	entities *entityStore
+	config Config
 }
 
-func (p *plugin) register(db *gorm.DB) {
+func New(cfg Config) gorm.Plugin {
+	return &plugin{
+		config: cfg,
+	}
+}
+
+func (p *plugin) Name() string {
+	return settings.PluginName
+}
+
+// Initialize plugin, see life-cycle in callbacks.RegisterDefaultCallbacks
+func (p *plugin) Initialize(db *gorm.DB) (err error) {
+
 	queryCallback := db.Callback().Query()
-	queryCallback.Before("gorm:query").Register("gormup:before_query", p.beforeQuery)
-	queryCallback.After("gorm:query").Register("gormup:after_query", p.afterQuery)
-	queryCallback.After("*").Register("gormup:after_all_query", p.afterAllQuery)
-
 	updateCallback := db.Callback().Update()
-	updateCallback.Before("gorm:update").Register("gormup:before_update", p.beforeUpdate)
-	updateCallback.After("gorm:update").Register("gormup:after_update", p.afterUpdate)
-
 	createCallback := db.Callback().Create()
-	createCallback.After("*").Register("gormup:after_create", p.afterCreate)
-
 	deleteCallback := db.Callback().Update()
-	deleteCallback.Before("*").Register("gormup:before_delete", p.beforeDelete)
+
+	r := registrar.New(p.Name())
+
+	// queryCallbacks
+	r.Add(queryCallback.Before("*"), "fetchFromCacheBeforeQuery", p.fetchFromCacheBeforeQuery)
+	r.Add(queryCallback.After("gorm:query"), "setToStoreAfterQuery", p.setToStoreAfterQuery)
+	r.Add(queryCallback.After("*"), "resetAfterQuery", p.resetAfterQuery)
+
+	// updateCallbacks
+	r.Add(updateCallback.Before("*"), "calcChangesBeforeUpdate", p.calcChangesBeforeUpdate)
+	r.Add(updateCallback.After("*"), "resetAfterUpdate", p.resetAfterUpdate)
+
+	// createCallback
+	r.Add(createCallback.After("*"), "setToCacheAfterCreate", p.setToCacheAfterCreate)
+
+	// deleteCallbacks
+	r.Add(deleteCallback.After("*"), "deleteFromStoreBeforeDelete", p.deleteFromStoreBeforeDelete)
+
+	return r.Register()
 }
 
-func (p *plugin) withoutQueryCache(db *gorm.DB) bool {
-	if p.config.WithoutQueryCache {
+func (p *plugin) isFetchCachingDisabled(db *gorm.DB) bool {
+	if settings.IsForce(db) {
 		return true
 	}
-	return p.getBool(db, withoutQueryCacheKey, false) || p.getBool(db, forceKey, false)
+	return !settings.FetchCachingEnabled(db, p.config.FetchCachingEnabled)
 }
 
-func (p *plugin) withoutReduceUpdate(db *gorm.DB) bool {
-	if p.config.WithoutReduceUpdate {
+func (p *plugin) isChangesForSavingDisabled(db *gorm.DB) bool {
+	if settings.IsForce(db) {
 		return true
 	}
-	return p.getBool(db, withoutReduceUpdateKey, false) || p.getBool(db, forceKey, false)
+	return !settings.SaveChangesOnlyEnabled(db, p.config.SaveChangesOnlyEnabled)
 }
 
-func (p *plugin) getOtherPrimaryKeys(sch *schema.Schema) (keys []string) {
-	if p.config.OtherPrimaryKeys != nil {
-		for _, name := range p.config.OtherPrimaryKeys[sch.Table] {
+func (p *plugin) getAdditionalPrimaryKeys(sch *schema.Schema) (keys []string) {
+	if p.config.AdditionalPrimaryKeys != nil {
+		for _, name := range p.config.AdditionalPrimaryKeys[sch.Table] {
 			field := sch.LookUpField(name)
 			if field != nil {
 				keys = append(keys, field.DBName)
@@ -73,7 +95,7 @@ func (p *plugin) getOtherPrimaryKeys(sch *schema.Schema) (keys []string) {
 	return keys
 }
 
-func (p *plugin) isSupportSelect(db *gorm.DB) bool {
+func (p *plugin) isFetchSupported(db *gorm.DB) bool {
 	if db.Error != nil {
 		return false
 	}
@@ -94,43 +116,45 @@ func (p *plugin) isSupportSelect(db *gorm.DB) bool {
 	}
 
 	dest := reflect.ValueOf(db.Statement.Dest)
-	if getModelType(dest).String() != db.Statement.Schema.ModelType.String() {
+	if fn.GetModelType(dest).String() != db.Statement.Schema.ModelType.String() {
 		return false
 	}
 
 	return true
 }
 
-func (p *plugin) beforeQuery(db *gorm.DB) {
-	if !p.isSupportSelect(db) {
+func (p *plugin) fetchFromCacheBeforeQuery(db *gorm.DB) {
+	if !p.isFetchSupported(db) {
 		return
 	}
 
-	db.Set(supportKey, true)
+	settings.SetSupported(db)
 
-	if p.withoutQueryCache(db) {
+	if p.isFetchCachingDisabled(db) {
 		return
 	}
 
-	p.extractModels(db)
+	p.getEntities(db)
 }
 
-func (p *plugin) extractModels(db *gorm.DB) {
-	extracted := p.extractModelsByColumn(db.Statement.Schema.PrioritizedPrimaryField.DBName, db)
+func (p *plugin) getEntities(db *gorm.DB) {
+	// try to get Entity by primary key
+	extracted := p.getEntitiesByColumn(db, db.Statement.Schema.PrioritizedPrimaryField.DBName)
 	if extracted {
 		return
 	}
 
-	for _, primaryKey := range p.getOtherPrimaryKeys(db.Statement.Schema) {
-		extracted = p.extractModelsByColumn(primaryKey, db)
+	for _, primaryKey := range p.getAdditionalPrimaryKeys(db.Statement.Schema) {
+		// try to get Entity by additional primary key
+		extracted = p.getEntitiesByColumn(db, primaryKey)
 		if extracted {
 			return
 		}
 	}
 }
 
-func (p *plugin) extractModelsByColumn(columnName string, db *gorm.DB) bool {
-	values, ok := p.extractColumnValuesFromConditions(columnName, db.Statement)
+func (p *plugin) getEntitiesByColumn(db *gorm.DB, columnName string) bool {
+	values, ok := p.extractColumnValuesFromConditions(db.Statement, columnName)
 	if !ok || len(values) == 0 {
 		return false
 	}
@@ -140,9 +164,9 @@ func (p *plugin) extractModelsByColumn(columnName string, db *gorm.DB) bool {
 
 	reflectModels := make([]reflect.Value, len(values))
 	for i, value := range values {
-		ent := p.entities.GetByFieldValue(ctx, tableName, columnName, value)
+		ent := store.GetByField(ctx, tableName, columnName, value)
 		if ent != nil {
-			reflectModels[i] = ent.reflectValue
+			reflectModels[i] = ent.RefValue
 		} else {
 			return false
 		}
@@ -152,34 +176,33 @@ func (p *plugin) extractModelsByColumn(columnName string, db *gorm.DB) bool {
 		return false
 	}
 
-	dest := reflect.ValueOf(db.Statement.Dest)
-	setValue(dest, reflectModels...)
+	// set destination value
+	fn.SetValue(reflect.ValueOf(db.Statement.Dest), reflectModels...)
 
+	// set error for skip query
 	db.Error = ErrAlreadyFetched
 
 	return true
 }
 
-func (p *plugin) afterQuery(db *gorm.DB) {
+func (p *plugin) setToStoreAfterQuery(db *gorm.DB) {
 	if db.Error != nil {
 		return
 	}
 
-	_, sup := db.Get(supportKey)
-	if !sup {
+	if !settings.IsSupported(db) {
 		return
 	}
 
 	p.setEntities(db)
 }
 
-func (p *plugin) afterAllQuery(db *gorm.DB) {
-	_, sup := db.Get(supportKey)
-	if !sup {
+func (p *plugin) resetAfterQuery(db *gorm.DB) {
+	defer settings.UnsetSupported(db)
+
+	if !settings.IsSupported(db) {
 		return
 	}
-
-	db.Statement.Settings.Delete(supportKey)
 
 	if errors.Is(db.Error, ErrAlreadyFetched) {
 		db.Error = nil
@@ -187,46 +210,41 @@ func (p *plugin) afterAllQuery(db *gorm.DB) {
 	}
 }
 
-func (p *plugin) afterCreate(db *gorm.DB) {
+func (p *plugin) setToCacheAfterCreate(db *gorm.DB) {
 	if db.Error != nil {
 		return
 	}
 	p.setEntities(db)
 }
 
-func (p *plugin) beforeDelete(db *gorm.DB) {
-	if db.Statement == nil || db.Statement.Schema == nil {
+func (p *plugin) deleteFromStoreBeforeDelete(db *gorm.DB) {
+	if db.Error != nil {
 		return
 	}
 
-	columnName := db.Statement.Schema.PrioritizedPrimaryField.DBName
-	tableName := db.Statement.Schema.Table
-
-	ids, ok := p.extractColumnValuesFromConditions(columnName, db.Statement)
-	if !ok {
-		return
-	}
-
-	for _, id := range ids {
-		p.entities.Delete(db.Statement.Context, getEntityKey(tableName, columnName, id))
+	entityKeys := p.extractCurrentEntityKeys(db.Statement)
+	if len(entityKeys) > 0 {
+		for _, entityKey := range entityKeys {
+			store.Delete(db.Statement.Context, entityKey)
+		}
 	}
 }
 
 func (p *plugin) setEntities(db *gorm.DB) {
 	ctx := db.Statement.Context
+	additionalKeys := p.getAdditionalPrimaryKeys(db.Statement.Schema)
 	values := p.extractEntityValues(db.Statement.Dest)
 	for _, value := range values {
-		ent := createEntity(
+		ent := entity.Make(
 			ctx,
-			db.Statement.Schema,
-			p.getOtherPrimaryKeys(db.Statement.Schema),
 			value,
+			db.Statement.Schema,
+			additionalKeys,
 		)
 		if ent == nil {
 			return
 		}
-		ent.Sync(ctx)
-		p.entities.Set(ctx, ent)
+		store.Add(ctx, ent)
 	}
 }
 
@@ -234,15 +252,15 @@ func (p *plugin) extractEntityValues(dest any) (out []reflect.Value) {
 
 	val := reflect.ValueOf(dest)
 
-	if is2PointerOfStruct(val.Type()) {
+	if fn.Is2PointerOfStruct(val.Type()) {
 		val = val.Elem()
 	}
 
-	if isValidStruct(val) {
+	if fn.IsValidEntityStruct(val) {
 		return []reflect.Value{val}
 	}
 
-	if isPointerOfArray(val.Type()) {
+	if fn.IsPointerOfArray(val.Type()) {
 		val = val.Elem()
 		length := val.Len()
 		i := 0
@@ -251,7 +269,7 @@ func (p *plugin) extractEntityValues(dest any) (out []reflect.Value) {
 				break
 			}
 			el := val.Index(i)
-			if isValidStruct(el) {
+			if fn.IsValidEntityStruct(el) {
 				out = append(out, el)
 			}
 			i += 1
@@ -262,17 +280,17 @@ func (p *plugin) extractEntityValues(dest any) (out []reflect.Value) {
 	return nil
 }
 
-func (p *plugin) extractColumnValuesFromConditions(name string, st *gorm.Statement) ([]string, bool) {
+func (p *plugin) extractColumnValuesFromConditions(st *gorm.Statement, columnName string) ([]string, bool) {
 	if len(st.Clauses) == 0 {
 		return nil, false
 	}
 
-	field := st.Schema.LookUpField(name)
+	field := st.Schema.LookUpField(columnName)
 	if field == nil {
 		return nil, false
 	}
 
-	columnName := field.DBName
+	dbColumnName := field.DBName
 	tableName := st.Schema.Table
 
 	var clauseWhere clause.Clause
@@ -302,11 +320,11 @@ func (p *plugin) extractColumnValuesFromConditions(name string, st *gorm.Stateme
 		}
 
 		given := strings.ToLower(strings.ReplaceAll(expr.SQL, " ", ""))
-		expect := strings.ToLower(fmt.Sprintf("%s=?", columnName))
+		expect := strings.ToLower(fmt.Sprintf("%s=?", dbColumnName))
 		if given != expect {
 			return nil, false
 		}
-		return []string{toString(expr.Vars[0])}, true
+		return []string{fn.ToString(expr.Vars[0])}, true
 	case clause.IN:
 		if len(expr.Values) != 1 {
 			return nil, false
@@ -318,12 +336,12 @@ func (p *plugin) extractColumnValuesFromConditions(name string, st *gorm.Stateme
 		if col.Table != clause.CurrentTable && col.Table != tableName {
 			return nil, false
 		}
-		if col.Name != clause.PrimaryKey && col.Name != columnName {
+		if col.Name != clause.PrimaryKey && col.Name != dbColumnName {
 			return nil, false
 		}
 		values := make([]string, len(expr.Values))
 		for i, v := range expr.Values {
-			values[i] = toString(v)
+			values[i] = fn.ToString(v)
 		}
 		return values, true
 	case clause.Eq:
@@ -334,144 +352,177 @@ func (p *plugin) extractColumnValuesFromConditions(name string, st *gorm.Stateme
 		if col.Table != clause.CurrentTable && col.Table != tableName {
 			return nil, false
 		}
-		if col.Name != clause.PrimaryKey && col.Name != columnName {
+		if col.Name != clause.PrimaryKey && col.Name != dbColumnName {
 			return nil, false
 		}
-		return []string{toString(expr.Value)}, true
+		return []string{fn.ToString(expr.Value)}, true
 	}
 
 	return nil, false
 }
 
-func (p *plugin) beforeUpdate(db *gorm.DB) {
-	if db.Error != nil {
+func (p *plugin) extractCurrentEntityKeys(st *gorm.Statement) []string {
+	if st == nil || st.Schema == nil {
+		return nil
+	}
+
+	primaryKey := st.Schema.PrioritizedPrimaryField.DBName
+	tableName := st.Schema.Table
+
+	primaryValues, ok := p.extractColumnValuesFromConditions(st, primaryKey)
+	if !ok {
+		return nil
+	}
+
+	keys := make([]string, 0, len(primaryValues))
+	for _, primaryValue := range primaryValues {
+		keys = append(keys, entity.GetEntityKey(tableName, primaryKey, primaryValue))
+	}
+
+	return keys
+}
+
+func (p *plugin) calcChangesBeforeUpdate(db *gorm.DB) {
+	if db.Error != nil ||
+		db.Statement.SkipHooks ||
+		p.isChangesForSavingDisabled(db) {
 		return
 	}
 
-	if db.Statement.SkipHooks {
+	selectColumns, restricted := db.Statement.SelectAndOmitColumns(false, false)
+	if restricted {
+		// not supported, already restricted
 		return
 	}
 
-	if p.withoutReduceUpdate(db) {
+	savingEntity := entity.FromStatement(db.Statement)
+	if savingEntity == nil {
+		// saving value not supported
 		return
 	}
 
-	if db.Statement.Schema != nil {
-		for _, c := range db.Statement.Schema.UpdateClauses {
-			db.Statement.AddClause(c)
+	settings.SetCurrentEntity(db, savingEntity)
+
+	prevEntity := store.Get(db.Statement.Context, savingEntity.GetKey())
+	if prevEntity == nil {
+		// prev Entity not found in cache
+		return
+	}
+
+	p.calcChanges(db.Statement.Context, selectColumns, savingEntity, prevEntity)
+
+	selects := make([]string, 0, len(selectColumns))
+	omits := make([]string, 0, len(selectColumns))
+	for field, isSelect := range selectColumns {
+		if isSelect {
+			selects = append(selects, field)
+		} else {
+			omits = append(omits, field)
 		}
 	}
 
-	if db.Statement.SQL.Len() == 0 {
-		db.Statement.SQL.Grow(180)
-		db.Statement.AddClauseIfNotExists(clause.Update{})
-		if _, ok := db.Statement.Clauses["SET"]; !ok {
-			if set := callbacks.ConvertToAssignments(db.Statement); len(set) != 0 {
-				defer delete(db.Statement.Clauses, "SET")
-				set = p.reduceUpdateSet(db, set)
-				if len(set) == 0 {
-					_ = db.AddError(ErrNotChanged)
-					return
+	if len(selects) == 0 {
+		// nothing to update
+		db.Error = ErrNotChanged
+		return
+	}
+
+	db.Statement.Selects = selects
+	db.Statement.Omits = omits
+}
+
+func (p *plugin) calcChanges(ctx context.Context, selectColumns map[string]bool, savingEntity, prevEntity *entity.Entity) {
+	sch := savingEntity.Schema
+
+	savingFields := savingEntity.Sync(ctx).GetFields()
+	prevFields := prevEntity.GetFields()
+
+	// calc changes for base fields
+	for fieldName, savingValue := range savingFields {
+		selectColumns[fieldName] = savingValue != prevFields[fieldName]
+	}
+
+	// calc changes for references of relationships
+	for _, rel := range sch.Relationships.Relations {
+		selectColumns[rel.Field.Name] = false
+
+		_, isZero := rel.Field.ValueOf(ctx, savingEntity.RefValue)
+		if !isZero {
+
+			rv := rel.Field.ReflectValueOf(ctx, savingEntity.RefValue) // relation reflect value
+			rv = reflect.Indirect(rv)
+
+			var rvItems []reflect.Value
+
+			switch rv.Kind() {
+			case reflect.Slice, reflect.Array:
+				println("-->", rel.Name, rv.Len())
+				for i := 0; i < rv.Len(); i++ {
+					rvItems = append(rvItems, reflect.Indirect(rv.Index(i)).Addr())
 				}
-				db.Statement.AddClause(set)
-			} else {
-				return
+			case reflect.Struct:
+				rvItems = append(rvItems, rv.Addr())
 			}
-		}
 
-		db.Statement.Build(db.Statement.BuildClauses...)
+			for _, ref := range rel.References {
+				if !ref.OwnPrimaryKey {
+					for _, rvItem := range rvItems {
+						pv, pvIsZero := ref.PrimaryKey.ValueOf(ctx, rvItem)
+						if pvIsZero {
+							// if primary key of relation is zero, then it is new relation
+							selectColumns[ref.ForeignKey.DBName] = true
+							selectColumns[rel.Field.Name] = true
+							println(rel.Name, ref.ForeignKey.Name, pvIsZero, pv)
+						} else {
+							fv, fvIsZero := ref.ForeignKey.ValueOf(ctx, savingEntity.RefValue)
+							// if Entity has not a reference or reference is changed
+							if fvIsZero || fn.ToString(fv) != fn.ToString(pv) {
+								println(rel.Name, ref.ForeignKey.Name, fvIsZero, fn.ToString(fv), fn.ToString(pv))
+								selectColumns[ref.ForeignKey.DBName] = true
+								selectColumns[rel.Field.Name] = true
+							}
+						}
+					}
+				} else {
+					selectColumns[rel.Field.Name] = true
+				}
+			}
+
+		}
+	}
+
+	// skip not updatable fields
+	for fieldName, isSelect := range selectColumns {
+		if !isSelect {
+			continue
+		}
+		field := sch.LookUpField(fieldName)
+		if field == nil || !field.Updatable || field.AutoUpdateTime > 0 {
+			// skip unknown or not updatable or auto update time
+			delete(selectColumns, fieldName)
+		}
 	}
 }
 
-func (p *plugin) afterUpdate(db *gorm.DB) {
-	if p.withoutReduceUpdate(db) {
-		return
+func (p *plugin) resetAfterUpdate(db *gorm.DB) {
+	defer settings.UnsetCurrentEntity(db)
+
+	entityKeys := p.extractCurrentEntityKeys(db.Statement)
+	if len(entityKeys) > 0 {
+		for _, key := range entityKeys {
+			store.Delete(db.Statement.Context, key)
+		}
 	}
 
 	if errors.Is(db.Error, ErrNotChanged) {
 		db.Error = nil
 		db.RowsAffected = -1
-	} else {
-		p.getEntity(db).Sync(db.Statement.Context)
-		p.deleteEntity(db)
-	}
-}
-
-func (p *plugin) reduceUpdateSet(db *gorm.DB, set clause.Set) clause.Set {
-
-	ctx := db.Statement.Context
-
-	current := createEntity(ctx, db.Statement.Schema, nil, db.Statement.ReflectValue)
-	if current == nil {
-		return set
 	}
 
-	original := p.entities.Get(ctx, current.GetKey())
-	if original == nil {
-		return set
-	}
-	original.reflectValue = current.reflectValue
-
-	p.setEntity(db, original)
-
-	sch := db.Statement.Schema
-
-	var changedSet clause.Set
-	var autoUpdateSet clause.Set
-	for _, v := range set {
-		if !isSupportForUpdate(v) {
-			continue
-		}
-		f, ok := sch.FieldsByDBName[v.Column.Name]
-		if !ok {
-			continue
-		}
-
-		newVal := toString(v.Value)
-		originalVal := original.fields[f.DBName]
-		if newVal == originalVal {
-			continue
-		}
-
-		if f.AutoUpdateTime > 0 {
-			autoUpdateSet = append(autoUpdateSet, v)
-		} else {
-			changedSet = append(changedSet, v)
+	if db.Error == nil {
+		currentEntity := settings.GetCurrentEntity(db)
+		if currentEntity != nil {
+			store.Add(db.Statement.Context, currentEntity)
 		}
 	}
-
-	if len(changedSet) > 0 && len(autoUpdateSet) > 0 {
-		changedSet = append(changedSet, autoUpdateSet...)
-	}
-
-	return changedSet
-}
-
-func (p *plugin) getBool(db *gorm.DB, key string, def bool) bool {
-	v, ok := db.Get(key)
-	if !ok {
-		return def
-	}
-	boolVal, ok := v.(bool)
-	if !ok {
-		return def
-	}
-	return boolVal
-}
-
-func (p *plugin) getEntity(db *gorm.DB) *entity {
-	v, ok := db.Get(entityKey)
-	if !ok {
-		return nil
-	}
-	ent, _ := v.(*entity)
-	return ent
-}
-
-func (p *plugin) setEntity(db *gorm.DB, ent *entity) {
-	db.Set(entityKey, ent)
-}
-
-func (p *plugin) deleteEntity(db *gorm.DB) {
-	db.Statement.Settings.Delete(entityKey)
 }

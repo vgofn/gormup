@@ -5,19 +5,20 @@ import (
 	"encoding/json"
 )
 
-type ContactInfo struct {
+type TestContact struct {
+	Name    string
+	Phone   string
 	Address string
 	Point   []int
-	Phone   string
 }
 
-func (m *ContactInfo) Scan(value interface{}) error {
+func (m *TestContact) Scan(value interface{}) error {
 	bytes, ok := value.([]byte)
 	if !ok {
 		return nil
 	}
 
-	result := ContactInfo{}
+	result := TestContact{}
 	err := json.Unmarshal(bytes, &result)
 	if err != nil {
 		return err
@@ -27,11 +28,11 @@ func (m *ContactInfo) Scan(value interface{}) error {
 	return err
 }
 
-func (m ContactInfo) Value() (driver.Value, error) {
+func (m TestContact) Value() (driver.Value, error) {
 	b, err := json.Marshal(m)
-	return string(b), err
+	return b, err
 }
 
-func (ContactInfo) GormDataType() string {
+func (TestContact) GormDataType() string {
 	return "jsonb"
 }

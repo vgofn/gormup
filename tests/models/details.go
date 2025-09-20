@@ -6,8 +6,8 @@ import (
 	"gorm.io/gorm"
 )
 
-type DocDetails struct {
-	ID uint64 `gorm:"primaryKey"`
+type TestDetails struct {
+	Id uint64 `gorm:"primaryKey"`
 
 	Printable bool
 	Published bool
@@ -18,6 +18,6 @@ type DocDetails struct {
 	DeletedAt gorm.DeletedAt `gorm:"index"`
 }
 
-func (*DocDetails) TableName() string {
-	return "docs.documents_details"
+func (*TestDetails) TableName() string {
+	return "test.details"
 }

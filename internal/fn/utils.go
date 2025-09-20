@@ -1,31 +1,14 @@
-package gormup
+package fn
 
 import (
-	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"reflect"
 
 	"github.com/shockerli/cvt"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-func isSupportForUpdate(v any) bool {
-	switch v.(type) {
-	case sql.NamedArg,
-		clause.Column,
-		clause.Table,
-		clause.Interface,
-		clause.Expression,
-		gorm.Valuer,
-		*gorm.DB:
-		return false
-	}
-	return true
-}
-
-func toString(v any) string {
+func ToString(v any) string {
 	if dv, ok := v.(driver.Valuer); ok && dv != nil {
 		if xv, err := dv.Value(); err == nil {
 			v = xv
@@ -53,7 +36,7 @@ func toString(v any) string {
 	return ""
 }
 
-func getModelType(v reflect.Value) reflect.Type {
+func GetModelType(v reflect.Value) reflect.Type {
 	t := v.Type()
 	for {
 		switch t.Kind() {
@@ -65,38 +48,38 @@ func getModelType(v reflect.Value) reflect.Type {
 	}
 }
 
-func isValidStruct(v reflect.Value) bool {
-	if isStruct(v.Type()) {
+func IsValidEntityStruct(v reflect.Value) bool {
+	if IsStruct(v.Type()) {
 		return true
 	}
-	if !isPointerOfStruct(v.Type()) {
+	if !IsPointerOfStruct(v.Type()) {
 		return false
 	}
 	return !v.IsZero() && !v.IsNil() && v.IsValid()
 }
 
-func isArray(v reflect.Type) bool {
+func IsArray(v reflect.Type) bool {
 	return v.Kind() == reflect.Array ||
 		v.Kind() == reflect.Slice
 }
 
-func isPointerOfArray(v reflect.Type) bool {
-	return v.Kind() == reflect.Ptr && isArray(v.Elem())
+func IsPointerOfArray(v reflect.Type) bool {
+	return v.Kind() == reflect.Ptr && IsArray(v.Elem())
 }
 
-func isStruct(v reflect.Type) bool {
+func IsStruct(v reflect.Type) bool {
 	return v.Kind() == reflect.Struct
 }
 
-func isPointerOfStruct(v reflect.Type) bool {
-	return v.Kind() == reflect.Ptr && isStruct(v.Elem())
+func IsPointerOfStruct(v reflect.Type) bool {
+	return v.Kind() == reflect.Ptr && IsStruct(v.Elem())
 }
 
-func is2PointerOfStruct(v reflect.Type) bool {
-	return v.Kind() == reflect.Ptr && isPointerOfStruct(v.Elem())
+func Is2PointerOfStruct(v reflect.Type) bool {
+	return v.Kind() == reflect.Ptr && IsPointerOfStruct(v.Elem())
 }
 
-func setValue(target reflect.Value, values ...reflect.Value) {
+func SetValue(target reflect.Value, values ...reflect.Value) {
 	if target.Kind() == reflect.Interface {
 		target = target.Elem()
 	}
@@ -105,11 +88,11 @@ func setValue(target reflect.Value, values ...reflect.Value) {
 		return
 	}
 
-	if isPointerOfArray(target.Type()) {
+	if IsPointerOfArray(target.Type()) {
 		newVal := reflect.MakeSlice(target.Elem().Type(), len(values), len(values))
 		for i, v := range values {
 			el := newVal.Index(i).Interface()
-			setValue(reflect.ValueOf(&el), v)
+			SetValue(reflect.ValueOf(&el), v)
 		}
 		target.Elem().Set(newVal)
 	} else {
@@ -118,21 +101,21 @@ func setValue(target reflect.Value, values ...reflect.Value) {
 			value = value.Elem()
 		}
 
-		if is2PointerOfStruct(target.Type()) {
-			if isPointerOfStruct(value.Type()) {
+		if Is2PointerOfStruct(target.Type()) {
+			if IsPointerOfStruct(value.Type()) {
 				target.Elem().Set(value)
-			} else if isStruct(value.Type()) {
+			} else if IsStruct(value.Type()) {
 				p := reflect.New(target.Type().Elem())
 				p.Elem().Set(value)
 				target.Elem().Set(p)
 			}
-		} else if isPointerOfStruct(target.Type()) {
+		} else if IsPointerOfStruct(target.Type()) {
 			if target.IsNil() {
 				target.Set(reflect.New(target.Type().Elem()))
 			}
-			if isPointerOfStruct(value.Type()) {
+			if IsPointerOfStruct(value.Type()) {
 				target.Elem().Set(value.Elem())
-			} else if isStruct(value.Type()) {
+			} else if IsStruct(value.Type()) {
 				target.Elem().Set(value)
 			}
 		}
